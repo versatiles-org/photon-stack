@@ -1,242 +1,118 @@
 # photon-stack
 
-Deployment for **[Photon](https://github.com/komoot/photon)**, the OpenStreetMap
-geocoder behind <https://geocode.versatiles.org>.
+A Docker image for **[Photon](https://github.com/komoot/photon)**, the
+OpenStreetMap geocoder, published as `ghcr.io/versatiles-org/photon` for
+`linux/amd64` and `linux/arm64`.
 
-Photon 1.x and nginx in Docker Compose: nginx terminates TLS, caches responses
-and rate-limits clients; certbot renews the certificate. Planet index, all
-languages. There is no official Photon image, so this repo builds a thin one,
-pins the version, and publishes it as `ghcr.io/versatiles-org/photon`.
-
-This README is about running the server. How to use it (endpoints, parameters,
-rate limit, attribution) is in the guide at
+There is no official Photon image, so this repo builds a thin one: a pinned
+Photon release on a JRE, with a healthcheck and a clear error when the index is
+missing. It is the image behind <https://geocode.versatiles.org>, which runs a
+planet index. How to use that service (endpoints,
+parameters, rate limit, attribution) is in the guide at
 <https://docs.versatiles.org/guides/use_geocode_versatiles_org>.
-
-```
-client ──► nginx :443 ──────────────► photon :2322 ──► ~92 GB index on local NVMe
-           cache 4g/7d, 5 req/s/IP                     mmapped, served from page cache
-```
 
 ## Quick start
 
-Needs Docker 27+, `lbzip2`, and about 110 GB free for the planet index.
+Photon needs an index. GraphHopper publishes ready-made ones, rebuilt about
+weekly: the planet (about 63 GB to download, 92 GB unpacked) or single regions,
+such as Andorra for a quick try:
 
 ```bash
-cp template.env .env && $EDITOR .env    # domain, index path, version, heap
-# certificates: see "Certificates" below
-docker compose pull
-bin/index/update.sh                     # fetches the index, see "The index" below
-docker compose up -d
-docker compose logs -f photon           # opening a ~92 GB index takes a minute or more
-bin/cert/setup_renewal.sh               # weekly renewal from cron
-bin/nginx/setup_auto_update.sh          # daily nginx image update from cron
-bin/log/setup_rotation.sh               # nightly log rotation from cron
+mkdir -p /var/lib/photon
+curl -fsSL https://download1.graphhopper.com/public/europe/andorra/photon-db-andorra-1.0-latest.tar.bz2 \
+  | tar -xj -C /var/lib/photon             # creates /var/lib/photon/photon_data
+chown -R 1000:1000 /var/lib/photon/photon_data
 
-curl "https://$DOMAIN_NAME/api?q=berlin&limit=1"
-```
-
-## nginx
-
-Configuration in `nginx/`: `nginx.conf` for the general settings,
-`templates/geocode.conf.template` for the server (rendered at container start,
-with `DOMAIN_NAME` from `.env`). What it does:
-
-- **Response cache**, 7 days, 4 GB. Answers change only with a new index.
-  Concurrent identical misses collapse into one request to Photon.
-- **Rate limit**, 5 requests per second per client address with a burst of 30,
-  then `429` with `Retry-After`. Needs the real client address: that is why the
-  compose network has IPv6 (see `docker-compose.yml`).
-- **`/status`** is passed to Photon uncached: point uptime monitors there, as
-  every other path may be answered from the cache even while Photon is down.
-- **Not for search engines**: `X-Robots-Tag: noindex` on every response, and a
-  `robots.txt` that keeps crawlers out of `/api` and `/reverse`.
-- **Logs**, in `volumes/nginx-log/`, see "Logs" below.
-- Port 80 redirects to HTTPS, except certbot's challenges.
-
-After a change is pushed, `bin/update.sh` on the server deploys it: it pulls,
-checks the config with `tests/nginx-config.sh`, renders the template again and
-reloads nginx without a gap. If the config doesn't load, it applies nothing and
-puts the checkout back to the commit before the pull. It recreates nginx only
-when the container no longer matches `docker-compose.yml` (about three seconds
-without nginx), checks that nginx answers HTTPS and Photon `/status`, and never
-touches Photon: when Photon needs a new image or version, it says what to run.
-`bin/update.sh --dry-run` lists what a pull would bring.
-
-**New nginx images** go live by themselves: `bin/nginx/update.sh` runs daily
-from cron (`bin/nginx/setup_auto_update.sh`), so a security fix in nginx is
-live within a day of its release. It pulls the nginx image and does nothing
-unless a newer one arrived. Then it checks the config with
-`tests/nginx-config.sh`, recreates nginx (about 3 seconds without it) and checks
-that it is healthy and answers HTTPS. If the config does not load, nginx keeps
-the previous image; if the new one does not work, nginx is recreated from the
-previous one. Photon is not touched. The log is `/var/log/nginx-update.log`; the
-script exits 1 whenever something needs a look.
-
-The rollout only picks up new images under the tag `docker-compose.yml` names
-(`nginx:1.31-…`). Once nginx.org stops releasing fixes for 1.31, that tag gets
-no new images, and the rollout alone would say "up to date" every day. So after
-each run, `bin/nginx/check_version.sh` compares the running nginx with nginx's
-releases (GitHub's list for nginx/nginx) and exits 1 when a newer release of the
-same line has been out for more than 2 days, or when the line is no longer one
-of the two nginx.org maintains (mainline and stable). Then move the tag in
-`docker-compose.yml` to a maintained line. If the release list can't be read,
-that is only a warning. The running and the newest version go into the job's
-report for the private dashboard (see "Cron job reports" below). The same
-script as in tiles.versatiles.org; `bin/nginx/check_version.sh 1.31.10` checks a
-version by hand.
-
-## Logs
-
-nginx writes three files to `volumes/nginx-log/`, as on tiles.versatiles.org.
-None of them has the query string, which for a geocoder is the search text.
-
-| File                   | Contains                                                                         | Kept    |
-|------------------------|----------------------------------------------------------------------------------|---------|
-| `access.tsv.gz`        | Every request: time, anonymised client address, path, status, size, request and upstream time, cache status, referer origin, user agent | 28 days |
-| `referer_stats.tsv.gz` | Every answered request (2xx, 304): referer origin, path, size, status, hour      | always  |
-| `error.log`            | nginx's own errors, critical only                                                | 28 days |
-
-- **Client address:** anonymised, the last octet of an IPv4 address zeroed, an
-  IPv6 address cut to its first two groups (32 of 128 bits).
-- **Referer:** only `scheme://host`, never the path or query string of the
-  referring page.
-- **Exception:** nginx writes `error.log` in a fixed format that includes the
-  full client address and request line. `bin/log/rotate.sh` anonymises both
-  and removes the query string every night, so they exist only in the live
-  file, for a day at most.
-
-`bin/log/rotate.sh` runs every night from cron (`bin/log/setup_rotation.sh`):
-it moves the request and error logs into one archive per day
-(`<name>.<YYYY-MM-DD>.…`) and deletes those older than 28 days, and on the 1st
-the usage statistics into one archive per month (`referer_stats.<YYYY-MM>.tsv.gz`),
-which are kept. The log is `/var/log/nginx-log-rotation.log`.
-
-The access logs are compressed while they are written and reach the file with
-up to a minute's delay. The last requests, the slowest, and the websites that
-send the most:
-
-```bash
-gzip -dc volumes/nginx-log/access.tsv.gz 2>/dev/null | tail
-gzip -dc volumes/nginx-log/access.tsv.gz 2>/dev/null | cut -f7 | sort -n | tail -20
-gzip -dc volumes/nginx-log/referer_stats*.tsv.gz 2>/dev/null | cut -f1 | sort | uniq -c | sort -rn | head
-```
-
-## Certificates
-
-certbot keeps its data in `volumes/letsencrypt/`, which nginx reads. The
-certbot service does not start with `docker compose up`; `bin/cert/renew.sh`
-runs it, renews when the certificate is due (30 days before it expires) and
-reloads nginx. `bin/cert/setup_renewal.sh` runs that weekly from cron.
-
-```bash
-bin/cert/renew.sh --dry-run             # the whole path, against Let's Encrypt staging
-```
-
-To move an existing certificate from a host certbot, copy its folder before the
-first start: `cp -a /etc/letsencrypt/. volumes/letsencrypt/`. Its renewal
-config names `/var/www` as webroot, which is where the certbot container sees
-`volumes/certbot-www/`.
-
-## Cron job reports
-
-The cron jobs (certificate renewal, log rotation, nginx updates and, if turned
-on, index updates) run through `bin/cron/run.sh`, which reports each run to the
-private dashboard on status.versatiles.org: the exit code, the last line of
-output, and when the next run is due, so a job that stops running shows too.
-The job's output still goes to its log file, and a report that fails never
-fails the job. These reports stay private, because some of them concern
-security. The same script as in tiles.versatiles.org.
-
-To turn them on, copy `REPORT_TOKEN_GEOCODE` from status.versatiles.org's
-`.env` into this server's `.env` as `REPORT_TOKEN`. To check it by hand:
-
-```bash
-bin/cron/run.sh nginx-update 86400 bin/nginx/update.sh   # runs the job and reports it, as cron does
-```
-
-## The index
-
-`bin/index/update.sh` installs the dump that `PHOTON_DUMP_URL` names
-(GraphHopper's planet dump by default, rebuilt about weekly). Run it as root.
-`--check` only reports whether the dump differs from the installed one.
-
-It replaces the index **in place**: the disk has no room for a second index
-next to the first (a 92 GB index, 50 GB free). So it stops Photon, deletes
-the old index and streams the dump straight into place, with no archive on
-disk. The first run, in November 2026, kept Photon down for 49 minutes, nearly
-all of it the download (63 GB at about 21 MB/s; lbzip2 keeps up with that).
-Meanwhile nginx answers only the searches in its cache, which in November 2026
-was 99.6 % of requests; new searches get a `502`. Before
-stopping anything it checks that the dump is reachable, that it is not the one
-already installed (its MD5, kept in `$PHOTON_DATA_DIR/dump.md5`), and that it
-fits. A failed download is tried three times; after that Photon stays stopped
-without an index, and a new run starts over.
-
-Automatic updates are off. `bin/index/setup_auto_update.sh` turns them on: a
-cron job on the 1st of each month at 02:00, logging to
-`/var/log/photon-index-update.log`. Fine for a demo server; anything that
-cannot go without new searches for a while needs a second disk instead.
-
-Without `lbzip2` (`apt install lbzip2`) it falls back to single-threaded
-`bzip2`, several times slower. The nginx cache keeps answers from the old
-index for up to 7 days.
-
-## The image
-
-`.github/workflows/image.yml` builds the image on every push and pull request
-and runs `tests/smoke.sh` against it on amd64 and arm64 (the server is a
-Hetzner arm64 machine). On `main` it publishes `linux/amd64` and `linux/arm64`
-to `ghcr.io/versatiles-org/photon` with three tags: the Photon version (what
-`PHOTON_VERSION` in `.env` names), `latest`, and `sha-<commit>`.
-
-The image runs on its own; compose only adds what is specific to this server:
-
-```bash
-docker run -d -p 2322:2322 -v /path/to/index:/photon/data \
+docker run -d --name photon -p 127.0.0.1:2322:2322 -v /var/lib/photon:/photon/data \
     ghcr.io/versatiles-org/photon:1.3.0 -cors-any
+
+curl "http://127.0.0.1:2322/api?q=andorra&limit=1"
 ```
 
-Arguments after the image name are passed to `photon serve`, after the image's
-own (`-data-dir`, listen address and port). JVM options such as the heap size go
-into `JAVA_TOOL_OPTIONS`. The container runs as uid 1000; give `--user` if the
-index belongs to someone else.
+The planet dump is `…/public/photon-db-planet-1.0-latest.tar.bz2`; the 1.0
+format is the one Photon 1.x reads. For the planet, unpack with `lbzip2`
+(`tar -x --use-compress-program=lbzip2`), which is several times faster than
+`bzip2`, and stream it as above: no archive on disk.
 
-**Upgrading Photon:** `.github/workflows/photon-release.yml` checks weekly for a
-new release and opens an issue with the new `PHOTON_VERSION` and `PHOTON_SHA256`
-for the `Dockerfile`. The base image, nginx and certbot are kept current by
-Dependabot.
+## Using the image
 
-**Security scan:** `.github/workflows/scan-images.yml` scans the images in
-`docker-compose.yml` (Photon, nginx, certbot) for known vulnerabilities every
-Monday. A run fails, and GitHub sends a failure email, when one has a CRITICAL
-or HIGH vulnerability with a fix available; the findings are under Security →
-Code scanning. The same workflow runs in tiles.versatiles.org. Trivy can't
-check nginx itself in the official nginx image, only the other packages in it
-(the workflow explains why).
+- **Tags:** the Photon version (such as `1.3.0`), `latest`, and
+  `sha-<commit>` for each build. A rebuild of the same Photon version (a new
+  base image, say) moves the version tag; the sha tag of the build before stays.
+- **The index** is mounted at `/photon/data` and must contain `photon_data/`.
+  Without it the container stops at once and says so.
+- **Arguments** after the image name are passed to `photon serve`, after the
+  image's own (`-data-dir`, listen address and port), for example `-cors-any`,
+  `-query-timeout 5`, `-max-results 20`, `-default-language en`.
+- **JVM options**, such as the heap size, go into `JAVA_TOOL_OPTIONS`.
+- **User:** the container runs as uid 1000. OpenSearch writes into the index
+  folder, so the uid has to own it; give `--user` (or `user:` in compose) if
+  the index belongs to someone else.
+- **Healthcheck:** the image asks Photon's `/status`. Opening a planet index
+  takes a minute or more after a start, longer with a cold disk.
 
-Test a change locally with:
+`docker-compose.yml` and `template.env` are a complete example for one
+server: `cp template.env .env`, adjust, `docker compose up -d`.
 
-```bash
-docker build -t photon-test .
-tests/smoke.sh photon-test
-```
+## Running it in production
+
+Put a reverse proxy in front of Photon, such as nginx. geocode.versatiles.org
+does, and these are the parts that matter:
+
+- **TLS**, which Photon doesn't do itself.
+- **A response cache.** Answers only change with a new index, so a cache of a
+  few GB for days is safe. On geocode.versatiles.org, 99.6 % of requests are
+  answered from the cache (November 2026), and searches keep working from it
+  while Photon is down for an index update.
+- **A rate limit per client address.** In Docker, check that the proxy sees
+  the real client address, also over IPv6: without IPv6 on the compose
+  network, Docker forwards IPv6 connections through a proxy of its own, and
+  every IPv6 client looks like the same address.
+- **Monitoring on `/status`,** passed to Photon uncached: every other path may
+  be answered from the cache while Photon is down.
+
+## Performance
+
+A planet index is 92 GB, usually more than the server's RAM, so only part of
+it stays in the page cache, and every query that misses it pays a disk seek.
+Everything else follows from that:
+
+- **The index must sit on local NVMe or SSD,** not a network volume. On
+  Hetzner, local NVMe seeks took 0.19 ms, a network volume 1.08 ms: 5.8× on
+  every cache miss.
+- **No memory limit on the container.** On cgroup v2, the page cache of the
+  mmapped Lucene index is charged to the container. A memory limit tells the
+  kernel to reclaim exactly the pages Photon depends on.
+- **A bind mount, not a named volume,** which keeps the index off the overlay2
+  graph driver.
+- **A small heap** (`-Xmx4g`). The measured peak for a planet index was 1.9 GB,
+  with no full GC in 428 days; every GB of heap is a GB the kernel can't use to
+  cache the index.
+
+With a planet index on a 15 GB server, expect about 60–90 ms for a cold query
+and 8–25 ms for a warm one.
+
+## Upgrading Photon
+
+`.github/workflows/photon-release.yml` checks weekly for a new release and
+opens an issue with the new `PHOTON_VERSION` and `PHOTON_SHA256` for the
+`Dockerfile`. Dependabot keeps the base image current.
 
 **There is no way back by default.** Each Photon release embeds an OpenSearch
 version, and OpenSearch records it in the index on start: after 1.3.0
 (OpenSearch 3.8) has opened an index, 1.2.1 (3.7) refuses it with `cannot
-downgrade a node`. The Lucene segments, nearly all of the 92 GB, stay
-untouched; only the metadata (`_state`, `translog`, logs, a few MB) changes. So
-before an upgrade, with Photon stopped, keep that metadata:
+downgrade a node`. The Lucene segments, nearly all of the index, stay
+untouched; only the metadata (`_state`, `translog`, logs, a few MB) changes.
+So before an upgrade, with Photon stopped, keep that metadata:
 
 ```bash
-docker compose stop photon
 tar -C /var/lib/photon -cf /root/photon-state.tar \
     --exclude='photon_data/node_1/data/nodes/0/indices/*/*/index' photon_data
 ```
 
 To go back, with Photon stopped: move everything written since the backup into
-a second archive (GNU tar's `--remove-files`), unpack the backup, and set the
-old `PHOTON_VERSION` in `.env`:
+a second archive (GNU tar's `--remove-files`), unpack the backup, and start the
+old version again:
 
 ```bash
 cd /var/lib/photon && find photon_data \
@@ -246,56 +122,25 @@ cd /var/lib/photon && find photon_data \
 tar -C /var/lib/photon -xf /root/photon-state.tar
 ```
 
-## Layout
+## Development
 
-|                              |                                                                                       |
-|------------------------------|---------------------------------------------------------------------------------------|
-| `template.env`               | domain, version, index path, port, heap — copy to `.env`, start there                 |
-| `docker-compose.yml`         | Photon, nginx, certbot; read the `mem_limit` comment before editing                   |
-| `Dockerfile`                 | `eclipse-temurin:25-jre` + the Photon jar (1.x embeds OpenSearch 3.x, needs Java 21+) |
-| `entrypoint.sh`              | fails fast and loudly if the index bind-mount is missing                              |
-| `nginx/`                     | TLS, response cache, rate limit, `robots.txt`                                         |
-| `bin/update.sh`              | deploys a push: pull, check and reload nginx; never touches Photon                    |
-| `bin/cert/`                  | certificate renewal and its cron job                                                  |
-| `bin/index/`                 | index update, in place, and its opt-in cron job                                       |
-| `bin/nginx/`                 | daily nginx image update and its cron job                                             |
-| `bin/log/`                   | nightly log rotation and deletion after 28 days, and its cron job                     |
-| `bin/cron/`                  | `run.sh`, which runs each cron job and reports it to the private dashboard            |
-| `tests/`                     | `smoke.sh` (image against a small real index), `nginx-config.sh` (`nginx -t`), `cron-run.sh` |
-| `.github/`                   | CI, image publishing, Dependabot, weekly Photon release check and vulnerability scan  |
-| `volumes/`                   | certificates, ACME challenges and nginx logs, written on the server, not committed    |
-| `bench.sh`                   | cold/warm latency measurement                                                         |
-
-## The one thing that determines performance
-
-The index is 92 GB against 15 GB of RAM, so ~11 % of it is cacheable and
-every query that misses the page cache pays a disk seek. Everything else is
-downstream of that:
-
-- **The index must sit on local NVMe** (0.19 ms seeks), not a Hetzner volume
-  (1.08 ms). 5.8× on every cache miss.
-- **No `mem_limit` in compose.** This host is cgroup v2, where page cache for
-  the mmapped Lucene index is charged to the container. A memory limit tells
-  the kernel to reclaim exactly the pages the service depends on.
-- **Bind-mount, not a named volume**, keeping the index off the overlay2
-  graph driver.
-- **Small heap** (`-Xmx4g`). Measured peak is 1.9 GB with 0 full GCs in 428
-  days; every GB of heap is a GB the kernel cannot use to cache the index.
-- **nginx caches responses** (7 days, 4 GB), so repeated queries never reach
-  Photon; in November 2026, 99.6 % of requests were answered from the cache.
-
-Expect **~60–90 ms cold, 8–25 ms warm**. Not "in-memory fast" — for that you'd
-need a two-tier setup (hot-region index in RAM, planet as fallback), which this
-config is compatible with adding later.
-
-## Benchmarking
+`.github/workflows/image.yml` builds the image on every push and pull request
+and runs `tests/smoke.sh` against it on amd64 and arm64: it starts the image
+with the Andorra index and sends it a search. On `main` it publishes the image.
+`.github/workflows/scan-images.yml` scans the published image for known
+vulnerabilities every Monday; findings are under Security → Code scanning.
 
 ```bash
-./bench.sh 2322          # one instance (PHOTON_HOST_PORT)
-./bench.sh 2322 2323     # two instances, same query set
+docker build -t photon-test .
+tests/smoke.sh photon-test
 ```
 
-A query is only cold once, so the script walks a different slice of a 60-query
-multilingual pool each run (counter in `.bench-run`, reset with `rm -f
-.bench-run`). It hits Photon directly through the loopback port, bypassing
-nginx and its cache.
+| File                 | What it is                                                                            |
+|----------------------|---------------------------------------------------------------------------------------|
+| `Dockerfile`         | `eclipse-temurin:25-jre` + the Photon jar (1.x embeds OpenSearch 3.x, needs Java 21+) |
+| `entrypoint.sh`      | starts `photon serve`; fails fast and loudly if the index is missing                  |
+| `healthcheck.sh`     | asks `/status` with bash's `/dev/tcp`, since the base image promises no curl or wget  |
+| `docker-compose.yml` | an example deployment; read the `mem_limit` comment before editing                    |
+| `template.env`       | the example's settings: version, index path, port, heap                               |
+| `tests/smoke.sh`     | the image against a small real index                                                  |
+| `.github/`           | build, test and publish, weekly Photon release check and vulnerability scan, Dependabot |

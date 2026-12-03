@@ -1,25 +1,17 @@
 name: Scan Images
 
 # -----------------------------------------------------------------------------
-# Weekly vulnerability scan of the images this server runs.
+# Weekly vulnerability scan of the published Photon image, the one the
+# example docker-compose.yml names (with template.env), so a version bump
+# there needs no change here.
 #
-# The same file is in tiles.versatiles.org and photon-stack. The image list
-# comes from the compose file (with template.env), so a version bump there
-# needs no change here. Images the compose file builds itself are built first.
-# versatiles/* images are skipped: versatiles-docker scans them.
-#
-# Only CRITICAL and HIGH findings with an available fix fail a job. A failed
-# scheduled run sends GitHub's failure email; the findings are listed under
-# Security → Code scanning, one category per image (named without its tag, so
-# alerts close properly after a version bump). To accept a finding, add its
-# ID to a `.trivyignore` file in the repository root with a reason and an
-# expiry date (`CVE-… exp:YYYY-MM-DD`).
-#
-# Blind spot: the official nginx images install nginx from nginx.org, but
-# Trivy checks every Alpine package against Alpine's own security data, where
-# nginx is the older stable branch. A vulnerable nginx 1.31.8 then looks newer
-# than Alpine's fixed 1.30.7 and passes. Everything else in the image is
-# scanned correctly; nginx itself is not.
+# Adapted from tiles.versatiles.org's. Only CRITICAL and HIGH findings
+# with an available fix fail a job. A failed scheduled run sends GitHub's
+# failure email; the findings are listed under Security → Code scanning, one
+# category per image (named without its tag, so alerts close properly after a
+# version bump). To accept a finding, add its ID to a `.trivyignore` file in
+# the repository root with a reason and an expiry date
+# (`CVE-… exp:YYYY-MM-DD`).
 # -----------------------------------------------------------------------------
 
 on:

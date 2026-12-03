@@ -40,7 +40,7 @@ RUN mkdir -p /photon/data /photon/tmp \
  && chmod 1777 /photon/tmp
 
 # Only what every deployment needs. Heap size, CORS, timeouts and result limits
-# are a deployment's choice; docker-compose.yml sets them for geocode.versatiles.org.
+# are a deployment's choice; the example docker-compose.yml sets them.
 # Without -Xmx the JVM takes a quarter of the RAM it sees.
 ENV JAVA_OPTS="-XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -Djava.io.tmpdir=/photon/tmp -Dfile.encoding=UTF-8" \
     PHOTON_ARGS="-data-dir /photon/data -listen-ip 0.0.0.0 -listen-port 2322"

@@ -64,7 +64,8 @@ jobs:
             echo
             echo "1. Read the [release notes](https://github.com/komoot/photon/releases/tag/$LATEST) for changes to the index format or to the command line."
             echo "2. Open a pull request: the Image workflow builds it and runs the smoke test on amd64 and arm64."
-            echo "3. After the merge, set \`PHOTON_VERSION=$LATEST\` in \`.env\` on the server, then \`docker compose pull && docker compose up -d\`."
+            echo "3. After the merge, set \`PHOTON_VERSION=$LATEST\` in \`template.env\`."
+            echo "4. Upgrade geocode.versatiles.org, as its repo's README says under \"Upgrading Photon\": back up the index metadata first if the embedded OpenSearch version changes."
           } > body.md
 
           gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file body.md
