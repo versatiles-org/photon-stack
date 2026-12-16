@@ -5,7 +5,7 @@
 # The base image is pinned by digest: the tag alone moves with every Temurin and
 # Ubuntu update, so two builds of the same commit could differ. Dependabot bumps
 # the digest (.github/dependabot.yml).
-FROM eclipse-temurin:25-jre-noble@sha256:e3b6f7887a50f20d8f07abf279d8a81a5953fb398a9555bd9edd56b9bd15968c
+FROM eclipse-temurin:25-jre-noble@sha256:4d4dcd22a86e89648ddee73ca484ae307df38d26c33a7475fe0b0458d2da2c0e
 
 # Bump both together. The checksum is the release asset's `digest` on GitHub:
 #   gh api repos/komoot/photon/releases/tags/<version> --jq '.assets[].digest'
